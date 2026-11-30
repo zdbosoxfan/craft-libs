@@ -10,6 +10,8 @@ on no other Craft crate.
   some raw formats (ORF `IIRO`/`IIRS`, RW2 `IIU`) when `ParseOptions::accept_raw_magic` is set (default).
 - Every field type: BYTE, ASCII, SHORT, LONG, RATIONAL, SBYTE, UNDEFINED, SSHORT, SLONG, SRATIONAL, FLOAT,
   DOUBLE, IFD, LONG8, SLONG8, IFD8.
+- `ParseOptions::exact_ascii` keeps an ASCII field that `Value::Ascii` can't write back byte for byte (extra or
+  inner NULs, no terminator, non-UTF-8 text) as `Value::AsciiBytes`, so a parsed and rewritten file keeps its bytes.
 - IFD chain + `SubIFDs` (330) + Exif (34665) / GPS (34853) / Interoperability (40965) pointer IFDs, resolved
   into a tree (`Ifd::sub_ifds`, `exif`, `gps`, `interop`). `Entry::offset` records the absolute position of
   each value (needed for maker notes and embedded blobs).

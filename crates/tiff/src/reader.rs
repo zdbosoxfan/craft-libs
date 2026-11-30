@@ -27,6 +27,9 @@ pub struct ParseOptions {
     pub follow_children: bool,
     /// Accept the TIFF-like magic numbers used by some raw formats (ORF `IIRO`/`IIRS`, RW2 `IIU`).
     pub accept_raw_magic: bool,
+    /// Keep an ASCII field that [`Value::Ascii`] can't reproduce byte for byte (extra or inner NULs, no terminator,
+    /// non-UTF-8 bytes) as [`Value::AsciiBytes`], so a copy writes back the same bytes and count.
+    pub exact_ascii: bool,
 }
 
 impl Default for ParseOptions {
@@ -39,6 +42,7 @@ impl Default for ParseOptions {
             value_budget: None,
             follow_children: true,
             accept_raw_magic: true,
+            exact_ascii: false,
         }
     }
 }
@@ -412,7 +416,19 @@ impl<'a> Ctx<'a> {
         }
         self.budget -= span.len;
         let bytes = self.data.get(usize::try_from(span.start).ok()?..usize::try_from(span.start + span.len).ok()?)?;
-        Some(Entry { tag: span.tag, value: decode(self.order, span.field_type, bytes), offset: span.start })
+        let value = match span.field_type {
+            FieldType::Ascii if self.opts.exact_ascii => exact_ascii(bytes),
+            typ => decode(self.order, typ, bytes),
+        };
+        Some(Entry { tag: span.tag, value, offset: span.start })
+    }
+}
+
+/// `Ascii` when it writes back exactly `b` (UTF-8 with one final NUL and no other), else `AsciiBytes`.
+fn exact_ascii(b: &[u8]) -> Value {
+    match b.strip_suffix(&[0]).filter(|text| !text.contains(&0)).and_then(|text| std::str::from_utf8(text).ok()) {
+        Some(text) => Value::Ascii(text.to_owned()),
+        None => Value::AsciiBytes(b.to_vec()),
     }
 }
 

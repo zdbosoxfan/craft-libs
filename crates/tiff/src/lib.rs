@@ -202,13 +202,17 @@ pub enum Value {
     Long8(Vec<u64>),
     SLong8(Vec<i64>),
     Ifd8(Vec<u64>),
+    /// An ASCII field's exact bytes, terminators and non-UTF-8 bytes included, which the writer writes back
+    /// unchanged. The reader gives it, with [`ParseOptions::exact_ascii`], when [`Value::Ascii`] would change the
+    /// field's bytes or count.
+    AsciiBytes(Vec<u8>),
 }
 
 impl Value {
     pub fn field_type(&self) -> FieldType {
         match self {
             Value::Byte(_) => FieldType::Byte,
-            Value::Ascii(_) => FieldType::Ascii,
+            Value::Ascii(_) | Value::AsciiBytes(_) => FieldType::Ascii,
             Value::Short(_) => FieldType::Short,
             Value::Long(_) => FieldType::Long,
             Value::Rational(_) => FieldType::Rational,
@@ -229,7 +233,7 @@ impl Value {
     /// Number of values (for ASCII: bytes including the terminating NUL).
     pub fn count(&self) -> usize {
         match self {
-            Value::Byte(v) | Value::Undefined(v) => v.len(),
+            Value::Byte(v) | Value::Undefined(v) | Value::AsciiBytes(v) => v.len(),
             Value::Ascii(s) => s.len() + 1,
             Value::Short(v) => v.len(),
             Value::Long(v) | Value::Ifd(v) => v.len(),
@@ -249,7 +253,7 @@ impl Value {
     pub fn get_f64(&self, i: usize) -> Option<f64> {
         Some(match self {
             Value::Byte(v) | Value::Undefined(v) => *v.get(i)? as f64,
-            Value::Ascii(_) => return None,
+            Value::Ascii(_) | Value::AsciiBytes(_) => return None,
             Value::Short(v) => *v.get(i)? as f64,
             Value::Long(v) | Value::Ifd(v) => *v.get(i)? as f64,
             Value::Rational(v) => {
@@ -314,7 +318,7 @@ impl Value {
 
     fn len_values(&self) -> usize {
         match self {
-            Value::Ascii(_) => 0,
+            Value::Ascii(_) | Value::AsciiBytes(_) => 0,
             _ => self.count(),
         }
     }
@@ -324,7 +328,7 @@ impl Value {
     pub fn as_str(&self) -> Option<String> {
         match self {
             Value::Ascii(s) => Some(s.split('\0').next().unwrap_or_default().trim_end().to_string()),
-            Value::Byte(b) | Value::Undefined(b) => {
+            Value::Byte(b) | Value::Undefined(b) | Value::AsciiBytes(b) => {
                 let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
                 Some(String::from_utf8_lossy(&b[..end]).trim_end().to_string())
             }
@@ -337,14 +341,18 @@ impl Value {
     pub fn as_strings(&self) -> Vec<String> {
         match self {
             Value::Ascii(s) => s.split('\0').map(|p| p.trim_end().to_string()).filter(|p| !p.is_empty()).collect(),
+            Value::AsciiBytes(b) => {
+                b.split(|&c| c == 0).map(|p| String::from_utf8_lossy(p).trim_end().to_string()).filter(|p| !p.is_empty()).collect()
+            }
             _ => self.as_str().into_iter().filter(|p| !p.is_empty()).collect(),
         }
     }
 
-    /// Raw bytes for `Byte` / `Undefined` / `SByte` / `Ascii` (an ASCII value's first string only).
+    /// Raw bytes for `Byte` / `Undefined` / `SByte` / `Ascii` (an ASCII value's first string only) / `AsciiBytes`
+    /// (every byte, terminators included).
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
-            Value::Byte(b) | Value::Undefined(b) => Some(b),
+            Value::Byte(b) | Value::Undefined(b) | Value::AsciiBytes(b) => Some(b),
             Value::Ascii(s) => s.as_bytes().split(|&c| c == 0).next(),
             _ => None,
         }

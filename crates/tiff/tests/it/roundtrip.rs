@@ -344,3 +344,37 @@ fn bigtiff_with_an_enormous_entry_count_does_not_panic() {
         assert_eq!(t.ifds.len(), 2, "{order:?}");
     }
 }
+
+#[test]
+fn exact_ascii_keeps_every_byte_through_two_copies() {
+    // Latin-1, several strings, extra NULs, no terminator and an empty field: text that `Ascii` would rewrite
+    let payloads: &[&[u8]] = &[b"\xe9\0", b"one\0two\0", b"Copyright \xa9 2026\0", b"text\0\0", b"no NUL", b""];
+    let exact = ParseOptions { exact_ascii: true, ..Default::default() };
+    for order in ORDERS {
+        for big in [false, true] {
+            let writer = TiffWriter::new(order, big);
+            let mut root = IfdBuilder::new();
+            for (tag, bytes) in (65000..).zip(payloads) {
+                root.set(tag, Value::AsciiBytes(bytes.to_vec()));
+            }
+            root.set(65100, Value::Ascii("plain".into()));
+            let mut file = writer.write(&[root]).unwrap();
+            for _ in 0..2 {
+                let ifd0 = Tiff::parse_with(&file, &exact).unwrap().ifds.remove(0);
+                for (tag, bytes) in (65000..).zip(payloads) {
+                    let entry = ifd0.get(tag).unwrap();
+                    assert_eq!(entry.value, Value::AsciiBytes(bytes.to_vec()), "tag {tag} {order:?} big {big}");
+                    let start = entry.offset as usize;
+                    assert_eq!(file.get(start..start + bytes.len()), Some(*bytes), "tag {tag} {order:?} big {big}");
+                }
+                assert_eq!(ifd0.value(65100), Some(&Value::Ascii("plain".into())), "text that round-trips stays Ascii");
+                assert_eq!(ifd0.value(65001).unwrap().as_strings(), Tiff::parse(&file).unwrap().ifds[0].value(65001).unwrap().as_strings());
+                let mut copy = IfdBuilder::new();
+                for entry in &ifd0.entries {
+                    copy.set(entry.tag, entry.value.clone());
+                }
+                file = writer.write(&[copy]).unwrap();
+            }
+        }
+    }
+}
