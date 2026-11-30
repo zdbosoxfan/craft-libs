@@ -155,8 +155,9 @@ impl ImageSourceData {
     }
 
     /// Serializes the data in `order`. Returns the bytes and warnings about blocks that were
-    /// dropped, or kept in a `liOP` envelope, because they could not be converted to a
-    /// little-endian layout.
+    /// kept in a `liOP` envelope (or, for a `liOP` block that is not one, dropped) because
+    /// their layout is unknown. A known-layout block that does not parse is an error, as in
+    /// Local Image.
     pub fn to_bytes(&self, order: ByteOrder) -> Result<(Vec<u8>, Vec<String>)> {
         Self::finish(self.body()?, self.version, order)
     }

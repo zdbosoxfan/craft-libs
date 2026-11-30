@@ -573,8 +573,7 @@ impl<'a> Tx<'a> {
                     data.len()
                 ));
             }
-            Err(e) if self.same_order() => return Err(PsdError::invalid(format!("{} block: {e}", String::from_utf8_lossy(&key)))),
-            Err(e) if self.from.is_little() => {
+            Err(e) if !self.same_order() && self.from.is_little() => {
                 let marker: &[u8; 4] = if &sig == b"8B64" { b"46B8" } else { b"MIB8" };
                 self.out[sig_at..sig_at + 4].copy_from_slice(marker);
                 self.patch_len(len_at, long, data.len() as u64)?;
@@ -586,10 +585,9 @@ impl<'a> Tx<'a> {
                     data.len()
                 ));
             }
-            Err(e) => {
-                self.out.truncate(before);
-                self.warnings.push(format!("{} block ({} bytes) dropped: {e}", String::from_utf8_lossy(&key), data.len()));
-            }
+            // A known layout that does not parse is an error, as in Local Image: big-endian
+            // data is never written into a little-endian file unconverted, nor silently lost.
+            Err(e) => return Err(PsdError::invalid(format!("{} block: {e}", String::from_utf8_lossy(&key)))),
         }
         Ok(())
     }
@@ -659,7 +657,7 @@ impl<'a> Tx<'a> {
             b"brst" => self.u32s_to_end()?,
             b"LMsk" => self.u16s_upto(6)?,
             b"FMsk" => self.u16s_to_end()?,
-            b"shmd" => self.metadata_setting()?,
+            b"shmd" => return self.metadata_setting(),
             // Effects (lfxs: the effects as applied to a group), content credentials (CAI).
             b"lfx2" | b"lmfx" | b"lfxs" | b"CAI " => {
                 self.u32()?;
@@ -1168,21 +1166,17 @@ impl<'a> Tx<'a> {
     // ---- other block layouts ----
 
     /// `shmd`: u32 count, then per item signature, key, copy flag, 3 bytes, u32 length, data.
-    /// An item whose layout is unknown is dropped on its own (and the count patched) rather
-    /// than taking the whole block with it.
-    fn metadata_setting(&mut self) -> Result<()> {
-        let n = self.r.u32()?;
+    /// An item of unknown layout makes the whole block unknown (`Ok(false)`), as in Local
+    /// Image: its items stay together, kept as stored or in a `liOP` envelope.
+    fn metadata_setting(&mut self) -> Result<bool> {
+        let n = self.u32()?;
         self.r.check_count(u64::from(n), 16)?;
-        let count_at = self.out.len();
-        self.out.extend_from_slice(&[0; 4]);
-        let mut kept = 0u32;
+        let same = self.same_order();
         for _ in 0..n {
-            let before = self.out.len();
             self.key()?;
             let key = self.key()?;
             self.u8()?;
             self.raw(3)?;
-            let same = self.same_order();
             let res = self.sized_region(false, |t| match &key {
                 b"cmls" | b"mlst" | b"cust" | b"tmln" | b"sgrp" | b"cinf" => t.versioned_descriptor(),
                 // mdyn (dynamic metadata) is one u32.
@@ -1192,15 +1186,11 @@ impl<'a> Tx<'a> {
                 _ => Err(PsdError::Unsupported(format!("metadata item {:?}", String::from_utf8_lossy(&key)))),
             });
             match res {
-                Ok(()) => kept += 1,
-                Err(e) if same => return Err(e),
-                Err(e) => {
-                    self.out.truncate(before);
-                    self.warnings.push(format!("shmd item {} dropped: {e}", String::from_utf8_lossy(&key)));
-                }
+                Err(PsdError::Unsupported(_)) if !same => return Ok(false),
+                res => res?,
             }
         }
-        self.patch_len(count_at, false, u64::from(kept))
+        Ok(true)
     }
 
     /// 26-byte path records: a u16 selector then, for knots, six fixed-point coordinates.

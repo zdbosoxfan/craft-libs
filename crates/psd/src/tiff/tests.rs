@@ -744,20 +744,49 @@ fn metadata_setting_items() {
     let desc = VersionedDescriptor::new(Descriptor::new("null")).to_bytes();
     let items = vec![crate::metadata::MetadataItem::new(*b"cmls", desc)];
     block_rt(*b"shmd", crate::metadata::write_shmd(&items));
-    // An unknown item cannot be converted: it is dropped on its own, the rest stays.
+    // An unknown item cannot be converted: as in Local Image, the whole block goes in a `liOP`
+    // envelope, every item kept, and reading the file back restores it.
     let items = vec![
         crate::metadata::MetadataItem::new(*b"zzzz", vec![1, 2, 3, 4, 5, 6, 7, 8]),
         crate::metadata::MetadataItem::new(*b"mdyn", vec![0, 0, 0, 1]),
         crate::metadata::MetadataItem::new(*b"cmls", VersionedDescriptor::new(Descriptor::new("null")).to_bytes()),
     ];
-    let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"shmd", crate::metadata::write_shmd(&items))], ..Default::default() };
+    let shmd = crate::metadata::write_shmd(&items);
+    let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"shmd", shmd.clone())], ..Default::default() };
     let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
-    assert_eq!(w.len(), 1, "{w:?}");
-    assert!(w[0].starts_with("shmd item zzzz dropped"), "{}", w[0]);
+    assert_eq!(w, [format!("shmd block ({} bytes) preserved in an opaque Big-order envelope", shmd.len())]);
+    assert!(little[36..].starts_with(b"MIB8POil"));
+    assert!(little[48..].starts_with(&opaque_envelope(0, b"shmd", &shmd)));
     let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
-    assert!(w.is_empty());
-    let back_items = crate::metadata::parse_shmd(&back.global_blocks[0].data).unwrap();
-    assert_eq!(back_items, items[1..].to_vec());
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(back.global_blocks, d.global_blocks);
+    assert_eq!(crate::metadata::parse_shmd(&back.global_blocks[0].data).unwrap(), items);
+}
+
+/// A little-endian `shmd` with an item of unknown layout is kept whole, as stored, and written
+/// back to a little-endian file byte for byte (craft dropped the item on its own).
+#[test]
+fn little_endian_shmd_with_an_unknown_item_is_kept_whole() {
+    let mut data = 2u32.to_le_bytes().to_vec();
+    for (key, item) in [(b"zzzz", [1u8, 2, 3, 4]), (b"nydm", [1, 0, 0, 0])] {
+        data.extend_from_slice(b"MIB8");
+        data.extend_from_slice(key);
+        data.extend_from_slice(&[1, 0, 0, 0]);
+        data.extend_from_slice(&4u32.to_le_bytes());
+        data.extend_from_slice(&item);
+    }
+    let mut raw = known(&sample_layers()).to_bytes(ByteOrder::Little).unwrap().0;
+    raw.extend_from_slice(b"MIB8dmhs");
+    raw.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&data);
+    let (back, w) = ImageSourceData::from_bytes(&raw).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let kept = back.global_blocks.iter().find(|b| &b.key == b"shmd").expect("kept");
+    assert!(kept.is_foreign_order());
+    assert_eq!(kept.data, data);
+    let (again, w) = back.to_bytes(ByteOrder::Little).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(again, raw);
 }
 
 #[test]
@@ -1220,8 +1249,8 @@ fn global_blocks_written_without_copies_keep_their_bytes() {
 }
 
 /// Nested structures are transcoded into one shared buffer. A block whose body fails
-/// part-way leaves no partial bytes: dropped on the way out (with the enclosing lengths
-/// patched as if it had never been there), or kept exactly as stored on the way in.
+/// part-way leaves no partial bytes: kept exactly as stored on the way in. On the way out it
+/// is an error, as in Local Image.
 #[test]
 fn a_nested_block_that_fails_part_way_leaves_nothing_behind() {
     let clean = sample_layers();
@@ -1243,13 +1272,25 @@ fn a_nested_block_that_fails_part_way_leaves_nothing_behind() {
     assert!(kept.is_foreign_order());
     let stored = little.windows(4).position(|w| w == b"2xfl").unwrap() + 8;
     assert_eq!(kept.data, little[stored..stored + fx.len()]);
-    // Big-endian data that fails part-way cannot go into a little-endian file: dropped.
+    // Big-endian data that fails part-way cannot go into a little-endian file: an error.
     let mut big_bad = d.clone();
     let mut broken = fx.clone();
     let at = broken.windows(4).position(|w| w == b"doub").unwrap();
     broken[at..at + 4].copy_from_slice(b"????");
     big_bad.layer_info.as_mut().unwrap().layers[0].blocks[0].data = broken;
-    let (little, w) = big_bad.to_bytes(ByteOrder::Little).unwrap();
-    assert_eq!(w.iter().filter(|w| w.starts_with("lfx2 block")).count(), 1, "{w:?}");
-    assert_eq!(little, clean.to_bytes(ByteOrder::Little).unwrap().0);
+    let e = big_bad.to_bytes(ByteOrder::Little).unwrap_err().to_string();
+    assert!(e.contains("Layr block") && e.contains("lfx2 block"), "{e}");
+}
+
+/// A known-layout block that does not parse is an error on a little-endian save, as in Local
+/// Image, not dropped with a warning; a big-endian save copies it as it is.
+#[test]
+fn known_blocks_that_fail_to_convert_are_errors() {
+    for (key, data) in [(*b"lyid", vec![1]), (*b"lfx2", vec![0, 0, 0, 0, 0, 0, 0, 16])] {
+        let mut d = sample_layers();
+        d.global_blocks.push(TaggedBlock::new(key, data));
+        let e = d.to_bytes(ByteOrder::Little).unwrap_err().to_string();
+        assert!(e.contains(&format!("{} block", String::from_utf8_lossy(&key))), "{e}");
+        assert!(d.to_bytes(ByteOrder::Big).is_ok());
+    }
 }
