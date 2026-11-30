@@ -495,19 +495,21 @@ impl<'a> Tx<'a> {
         // A `liOP` envelope ([`OPAQUE`]) is copied as it is, so a big-endian block of unknown
         // layout that Local Image wrapped survives little-endian saves. One holding a
         // little-endian block, or a big-endian one read into the big-endian model, is
-        // written back as that block below.
-        let envelope = (key == *b"liOP" && data.starts_with(OPAQUE)).then(|| opaque_envelope(data, self.version, self.depth + 1));
-        let unwrap = match &envelope {
-            Some(Ok((order, sig, key, payload))) if order.is_little() || *order == self.to => Some((*order, *sig, *key, *payload)),
-            _ => None,
+        // written back as that block below. A malformed envelope is an error, as in Local
+        // Image: it is never written out unchecked.
+        let envelope = if key == *b"liOP" && data.starts_with(OPAQUE) {
+            Some(opaque_envelope(data, self.version, self.depth + 1).map_err(|e| PsdError::invalid(format!("liOP block: {e}")))?)
+        } else {
+            None
         };
+        let unwrap = envelope.filter(|(order, ..)| order.is_little() || *order == self.to);
         // The body is transcoded straight into this output, after the length placeholder.
         let data_at = self.out.len();
         let mut child = self.nested(data, self.depth + 1);
         let handled = if child.depth > MAX_DEPTH {
             Err(PsdError::LimitExceeded("tagged block nesting too deep"))
-        } else if let Some(envelope) = envelope {
-            envelope.map(|_| unwrap.is_none())
+        } else if envelope.is_some() {
+            Ok(unwrap.is_none())
         } else if data.is_empty() {
             Ok(true)
         } else {
@@ -526,7 +528,7 @@ impl<'a> Tx<'a> {
         let pad_bytes = self.r.bytes(pad)?;
         if let Some((order, sig, key, payload)) = unwrap {
             self.out.truncate(before);
-            return self.unwrapped_block(order, sig, key, payload, pad_bytes);
+            return self.stored_block(order, sig, key, payload, pad_bytes);
         }
         match handled {
             Ok(true) => {
@@ -546,6 +548,22 @@ impl<'a> Tx<'a> {
                 self.patch_len(len_at, long, data.len() as u64)?;
                 self.out.extend_from_slice(data);
                 self.out.extend_from_slice(pad_bytes);
+            }
+            // Big-endian model, little-endian file: kept in a `liOP` envelope with its byte
+            // order, as Local Image does, and restored when read back. A `liOP` block that is
+            // not an envelope cannot be wrapped (an envelope may not hold one), so it is dropped.
+            Ok(false) if key != *b"liOP" => {
+                self.out.truncate(before);
+                let size = u32::try_from(data.len()).map_err(|_| PsdError::LimitExceeded("opaque block size"))?;
+                // Order 0 (big-endian), then 3 zero bytes.
+                let envelope = [OPAQUE.as_slice(), &[0; 4], &sig, &key, &size.to_be_bytes(), data].concat();
+                self.stored_block(self.to, sig, *b"liOP", &envelope, pad_bytes)?;
+                self.warnings.push(format!(
+                    "{} block ({} bytes) preserved in an opaque {:?}-order envelope",
+                    String::from_utf8_lossy(&key),
+                    data.len(),
+                    self.from
+                ));
             }
             Ok(false) => {
                 self.out.truncate(before);
@@ -576,10 +594,11 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
-    /// The block in a `liOP` envelope, its data in `order`'s layout. Written as a native block
-    /// into output of that order; little-endian data goes into the big-endian model with the
-    /// `MIB8` / `46B8` marker, as a block of unknown layout read from a little-endian file does.
-    fn unwrapped_block(&mut self, order: ByteOrder, sig: [u8; 4], key: [u8; 4], data: &[u8], padding: &[u8]) -> Result<()> {
+    /// A block whose data is copied as stored, in `order`'s layout (a `liOP` envelope, or the
+    /// block in one). Written as a native block into output of that order; little-endian data
+    /// goes into the big-endian model with the `MIB8` / `46B8` marker, as a block of unknown
+    /// layout read from a little-endian file does.
+    fn stored_block(&mut self, order: ByteOrder, sig: [u8; 4], key: [u8; 4], data: &[u8], padding: &[u8]) -> Result<()> {
         let long = uses_long_length(self.version, &key);
         if order.is_little() {
             self.out.extend(sig.iter().rev());

@@ -21,11 +21,13 @@
 //! A block the transcoder does not know is never dropped on the way in: its bytes are kept
 //! verbatim with the signature `MIB8` (`46B8` for `8B64`) marking that they are in little-endian
 //! layout ([`TaggedBlock::is_foreign_order`]), so a later save to a little-endian TIFF writes it
-//! back exactly. Only a save to the *other* byte order has to drop such a block, with a warning:
-//! a byte-swapped block passed through unchanged would be read as garbage by every other
-//! application (and would end the block list for readers that stop at a bad signature). Local
-//! Image's blocks are the exception: its AI-generation provenance (`liGM`) is stored the same in
-//! either order, and its `liOP` envelope keeps a block of unknown layout with its byte order.
+//! back exactly. A big-endian block of unknown layout cannot be passed through unchanged into a
+//! little-endian TIFF (every other application would read it as garbage, and readers that stop
+//! at a bad signature would end the block list there), so, as Local Image does, it is kept in a
+//! private `liOP` envelope that records its byte order, with a warning; reading the file back
+//! restores the original block. Other applications may ignore the envelope, but its payload is
+//! never relabelled. Local Image's AI-generation provenance (`liGM`) is stored the same in
+//! either order and is copied as it is.
 
 use crate::descriptor::MAX_DEPTH;
 use crate::error::{PsdError, Result};
@@ -153,7 +155,8 @@ impl ImageSourceData {
     }
 
     /// Serializes the data in `order`. Returns the bytes and warnings about blocks that were
-    /// dropped because they could not be converted to a little-endian layout.
+    /// dropped, or kept in a `liOP` envelope, because they could not be converted to a
+    /// little-endian layout.
     pub fn to_bytes(&self, order: ByteOrder) -> Result<(Vec<u8>, Vec<String>)> {
         Self::finish(self.body()?, self.version, order)
     }

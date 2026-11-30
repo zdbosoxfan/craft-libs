@@ -34,8 +34,8 @@ fn taking_the_layers_writes_the_same_bytes_as_copying_them() {
     }
 }
 
-/// `d` without the blocks a little-endian round trip drops, and without the layer-info
-/// padding (which follows the body length, so it changes when blocks are dropped).
+/// `d` without the blocks of unknown layout the generator plants, and without the layer-info
+/// padding (which follows the body length, so it changes when blocks are dropped or wrapped).
 fn known(d: &ImageSourceData) -> ImageSourceData {
     let mut d = d.clone();
     d.byte_order = ByteOrder::Big;
@@ -847,7 +847,7 @@ fn annotation_block() {
 }
 
 #[test]
-fn unknown_blocks_kept_in_big_dropped_in_little() {
+fn unknown_blocks_kept_in_big_wrapped_in_little() {
     let mut d = sample_layers();
     d.global_blocks.push(TaggedBlock::new(*b"Zzzz", vec![1, 2, 3, 4, 5]));
     let (big, w) = d.to_bytes(ByteOrder::Big).unwrap();
@@ -855,18 +855,43 @@ fn unknown_blocks_kept_in_big_dropped_in_little() {
     let (back, w) = ImageSourceData::from_bytes(&big).unwrap();
     assert!(w.is_empty());
     assert_eq!(back.global_blocks, d.global_blocks);
-    // Big-endian data of unknown layout cannot go into a little-endian file.
+    // Big-endian data of unknown layout cannot go into a little-endian file as it is: as
+    // Local Image does, it goes in a `liOP` envelope, and reading the file restores it.
     let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
-    assert_eq!(w.iter().filter(|w| w.starts_with("Zzzz block (5 bytes) dropped")).count(), 1, "{w:?}");
+    assert_eq!(w.iter().filter(|w| w.starts_with("Zzzz block (5 bytes) preserved")).count(), 1, "{w:?}");
+    assert!(little.windows(8).any(|x| x == b"MIB8POil"));
     let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
     assert!(w.is_empty());
-    assert_eq!(back.global_blocks.iter().map(|b| b.key).collect::<Vec<_>>(), vec![*b"Patt", *b"FMsk"]);
+    assert_eq!(back.global_blocks, d.global_blocks);
     assert_eq!(known(&back).layer_info, known(&d).layer_info);
+    // A `liOP` block that is not an envelope cannot be wrapped (an envelope may not hold one).
+    let mut d = sample_layers();
+    d.global_blocks.push(TaggedBlock::new(*b"liOP", vec![1, 2, 3, 4]));
+    let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+    assert_eq!(w.iter().filter(|w| w.starts_with("liOP block (4 bytes) dropped")).count(), 1, "{w:?}");
+    assert_eq!(little, sample_layers().to_bytes(ByteOrder::Little).unwrap().0);
+}
+
+/// A big-endian block of unknown layout, global or in a layer, comes back byte for byte after
+/// a little-endian save: the big-endian save of the file read back is the original one.
+#[test]
+fn unknown_big_endian_blocks_survive_a_little_endian_save() {
+    let mut d = known(&sample_layers());
+    d.global_blocks.push(TaggedBlock::new(*b"Zzzz", vec![1, 2, 3, 4, 5]));
+    d.layer_info.as_mut().unwrap().layers[0].blocks.push(TaggedBlock::new(*b"Yyyy", vec![6, 7, 8]));
+    let (big, w) = d.to_bytes(ByteOrder::Big).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+    assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w.iter().all(|w| w.contains("preserved in an opaque Big-order envelope")), "{w:?}");
+    let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(back.to_bytes(ByteOrder::Big).unwrap().0, big);
 }
 
 #[test]
 fn unknown_blocks_from_a_little_endian_file_are_kept_with_their_byte_order() {
-    let d = sample_layers();
+    let d = known(&sample_layers());
     let (little, _) = d.to_bytes(ByteOrder::Little).unwrap();
     // A little-endian file with a block of unknown layout, among known ones.
     let mut raw = little.clone();
@@ -978,12 +1003,12 @@ fn opaque_envelopes_keep_their_block_in_either_order() {
     assert!(back.to_bytes(ByteOrder::Little).unwrap().0.windows(native.len()).any(|x| x == native));
 }
 
-/// A malformed envelope, or one passing off data as a block of known layout, is never
-/// written out unchecked: a little-endian save drops it with a warning.
+/// A malformed envelope, or one passing off data as a block of known layout, is an error, as
+/// in Local Image: it is neither written into a little-endian file nor read from one.
 #[test]
-fn malformed_opaque_envelopes_are_not_written() {
+fn malformed_opaque_envelopes_are_errors() {
     let clean = sample_layers();
-    let (expected, _) = clean.to_bytes(ByteOrder::Little).unwrap();
+    let (little, _) = clean.to_bytes(ByteOrder::Little).unwrap();
     for case in 0..3 {
         let mut data = opaque_envelope(1, b"Zzzz", &[1, 2, 3, 4]);
         match case {
@@ -992,10 +1017,13 @@ fn malformed_opaque_envelopes_are_not_written() {
             _ => data[20..24].fill(0),
         }
         let mut d = clean.clone();
-        d.global_blocks.push(TaggedBlock::new(*b"liOP", data));
-        let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
-        assert_eq!(w.iter().filter(|w| w.starts_with("liOP block")).count(), 1, "case {case}: {w:?}");
-        assert_eq!(little, expected, "case {case}");
+        d.global_blocks.push(TaggedBlock::new(*b"liOP", data.clone()));
+        assert!(d.to_bytes(ByteOrder::Little).is_err(), "case {case}");
+        let mut raw = little.clone();
+        raw.extend_from_slice(b"MIB8POil");
+        raw.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&data);
+        assert!(ImageSourceData::from_bytes(&raw).is_err(), "case {case}");
     }
 }
 
