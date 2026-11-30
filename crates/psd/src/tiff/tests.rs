@@ -938,18 +938,21 @@ fn opaque_envelope(order: u8, key: &[u8; 4], data: &[u8]) -> Vec<u8> {
 
 /// Local Image keeps a block of unknown layout in a `liOP` envelope rather than lose it to the
 /// other byte order. One holding big-endian data is copied as it is, so it survives
-/// little-endian saves; one holding little-endian data is written back as that block.
+/// little-endian saves, and read back into the big-endian model it is the original block
+/// again; one holding little-endian data is written back as that block.
 #[test]
 fn opaque_envelopes_keep_their_block_in_either_order() {
     let clean = known(&sample_layers());
     let mut d = clean.clone();
-    let big_data = opaque_envelope(0, b"Zzzz", &[1, 2, 3, 4, 5]);
-    d.global_blocks.push(TaggedBlock::new(*b"liOP", big_data.clone()));
+    d.global_blocks.push(TaggedBlock::new(*b"liOP", opaque_envelope(0, b"Zzzz", &[1, 2, 3, 4, 5])));
     let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
     assert!(w.is_empty(), "{w:?}");
+    assert!(little.windows(4).any(|x| x == b"POil"));
     let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
     assert!(w.is_empty(), "{w:?}");
-    assert_eq!(back.global_blocks, d.global_blocks);
+    let mut restored = clean.clone();
+    restored.global_blocks.push(TaggedBlock::new(*b"Zzzz", vec![1, 2, 3, 4, 5]));
+    assert_eq!(back.global_blocks, restored.global_blocks);
 
     // In a little-endian save, little-endian data leaves its envelope.
     let little_data = [9, 8, 7, 6];

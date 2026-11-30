@@ -493,11 +493,12 @@ impl<'a> Tx<'a> {
         self.out.extend_from_slice(if long { &[0u8; 8] } else { &[0u8; 4] });
         let data = self.r.bytes_u64(len)?;
         // A `liOP` envelope ([`OPAQUE`]) is copied as it is, so a big-endian block of unknown
-        // layout that Local Image wrapped survives little-endian saves; one holding a
-        // little-endian block is written back as that block below.
+        // layout that Local Image wrapped survives little-endian saves. One holding a
+        // little-endian block, or a big-endian one read into the big-endian model, is
+        // written back as that block below.
         let envelope = (key == *b"liOP" && data.starts_with(OPAQUE)).then(|| opaque_envelope(data, self.version, self.depth + 1));
         let unwrap = match &envelope {
-            Some(Ok((ByteOrder::Little, sig, key, payload))) => Some((*sig, *key, *payload)),
+            Some(Ok((order, sig, key, payload))) if order.is_little() || *order == self.to => Some((*order, *sig, *key, *payload)),
             _ => None,
         };
         // The body is transcoded straight into this output, after the length placeholder.
@@ -523,9 +524,9 @@ impl<'a> Tx<'a> {
         let rest = self.r.peek_rest();
         let pad = (0..=3usize).find(|&k| k == rest.len() || (k < rest.len() && is_sig(&rest[k..], self.from.is_little()))).unwrap_or(0);
         let pad_bytes = self.r.bytes(pad)?;
-        if let Some((sig, key, payload)) = unwrap {
+        if let Some((order, sig, key, payload)) = unwrap {
             self.out.truncate(before);
-            return self.little_endian_block(sig, key, payload, pad_bytes);
+            return self.unwrapped_block(order, sig, key, payload, pad_bytes);
         }
         match handled {
             Ok(true) => {
@@ -575,12 +576,16 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
-    /// A block whose data is in little-endian layout (from a `liOP` envelope): written as one
-    /// into little-endian output, and with the `MIB8` / `46B8` marker into the big-endian
-    /// model, as a block of unknown layout read from a little-endian file is.
-    fn little_endian_block(&mut self, sig: [u8; 4], key: [u8; 4], data: &[u8], padding: &[u8]) -> Result<()> {
+    /// The block in a `liOP` envelope, its data in `order`'s layout. Written as a native block
+    /// into output of that order; little-endian data goes into the big-endian model with the
+    /// `MIB8` / `46B8` marker, as a block of unknown layout read from a little-endian file does.
+    fn unwrapped_block(&mut self, order: ByteOrder, sig: [u8; 4], key: [u8; 4], data: &[u8], padding: &[u8]) -> Result<()> {
         let long = uses_long_length(self.version, &key);
-        self.out.extend(sig.iter().rev());
+        if order.is_little() {
+            self.out.extend(sig.iter().rev());
+        } else {
+            self.out.extend_from_slice(&sig);
+        }
         if self.to.is_little() {
             self.out.extend(key.iter().rev());
         } else {
