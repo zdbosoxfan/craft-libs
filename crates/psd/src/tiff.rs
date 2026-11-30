@@ -23,7 +23,9 @@
 //! layout ([`TaggedBlock::is_foreign_order`]), so a later save to a little-endian TIFF writes it
 //! back exactly. Only a save to the *other* byte order has to drop such a block, with a warning:
 //! a byte-swapped block passed through unchanged would be read as garbage by every other
-//! application (and would end the block list for readers that stop at a bad signature).
+//! application (and would end the block list for readers that stop at a bad signature). Local
+//! Image's blocks are the exception: its AI-generation provenance (`liGM`) is stored the same in
+//! either order, and its `liOP` envelope keeps a block of unknown layout with its byte order.
 
 use crate::descriptor::MAX_DEPTH;
 use crate::error::{PsdError, Result};

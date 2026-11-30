@@ -41,6 +41,42 @@ fn is_sig(b: &[u8], little: bool) -> bool {
     }
 }
 
+/// Local Image's envelope (a `liOP` block) for a block kept in the byte order it was read in:
+/// this magic, a u8 order (0 big, 1 little), 3 zero bytes, the block's signature and key, a
+/// big-endian u32 data length, the data and up to 3 zero bytes. Every field is big-endian
+/// whatever the file's order, so the envelope is copied as it is.
+const OPAQUE: &[u8; 16] = b"LI-TIFF-OPAQUE\0\x01";
+
+/// A `liOP` envelope's block: its byte order, signature, key and data.
+type Envelope<'a> = (ByteOrder, [u8; 4], [u8; 4], &'a [u8]);
+
+/// The block in a `liOP` envelope. A payload whose key has a known layout is refused (`shmd`
+/// excepted, as it may hold unknown items), so an envelope never passes off unconverted bytes
+/// as a typed block.
+fn opaque_envelope(data: &[u8], version: Version, depth: usize) -> Result<Envelope<'_>> {
+    if data.len() < 32 || data[16] > 1 || data[17..20] != [0, 0, 0] {
+        return Err(PsdError::invalid("invalid opaque TIFF block envelope"));
+    }
+    let order = if data[16] == 0 { ByteOrder::Big } else { ByteOrder::Little };
+    let size = u32::from_be_bytes([data[28], data[29], data[30], data[31]]) as usize;
+    let end = 32usize.checked_add(size).ok_or(PsdError::LimitExceeded("opaque block size"))?;
+    let payload = data.get(32..end).ok_or_else(|| PsdError::invalid("truncated opaque TIFF block"))?;
+    if data.len() - end > 3 || data[end..].iter().any(|&b| b != 0) {
+        return Err(PsdError::invalid("invalid opaque TIFF block padding"));
+    }
+    let signature = [data[20], data[21], data[22], data[23]];
+    let key = [data[24], data[25], data[26], data[27]];
+    if !matches!(&signature, b"8BIM" | b"8B64") || key == *b"liOP" {
+        return Err(PsdError::invalid("invalid opaque TIFF block identity"));
+    }
+    let mut check = Tx::new(payload, version, order, order);
+    check.depth = depth;
+    if depth > MAX_DEPTH || (check.block_body(&key)? && key != *b"shmd") {
+        return Err(PsdError::invalid("typed payload cannot masquerade as an opaque TIFF block"));
+    }
+    Ok((order, signature, key, payload))
+}
+
 fn height(top: i32, bottom: i32) -> usize {
     usize::try_from(bottom.saturating_sub(top)).unwrap_or(0)
 }
@@ -456,11 +492,21 @@ impl<'a> Tx<'a> {
         let len_at = self.out.len();
         self.out.extend_from_slice(if long { &[0u8; 8] } else { &[0u8; 4] });
         let data = self.r.bytes_u64(len)?;
+        // A `liOP` envelope ([`OPAQUE`]) is copied as it is, so a big-endian block of unknown
+        // layout that Local Image wrapped survives little-endian saves; one holding a
+        // little-endian block is written back as that block below.
+        let envelope = (key == *b"liOP" && data.starts_with(OPAQUE)).then(|| opaque_envelope(data, self.version, self.depth + 1));
+        let unwrap = match &envelope {
+            Some(Ok((ByteOrder::Little, sig, key, payload))) => Some((*sig, *key, *payload)),
+            _ => None,
+        };
         // The body is transcoded straight into this output, after the length placeholder.
         let data_at = self.out.len();
         let mut child = self.nested(data, self.depth + 1);
         let handled = if child.depth > MAX_DEPTH {
             Err(PsdError::LimitExceeded("tagged block nesting too deep"))
+        } else if let Some(envelope) = envelope {
+            envelope.map(|_| unwrap.is_none())
         } else if data.is_empty() {
             Ok(true)
         } else {
@@ -477,6 +523,10 @@ impl<'a> Tx<'a> {
         let rest = self.r.peek_rest();
         let pad = (0..=3usize).find(|&k| k == rest.len() || (k < rest.len() && is_sig(&rest[k..], self.from.is_little()))).unwrap_or(0);
         let pad_bytes = self.r.bytes(pad)?;
+        if let Some((sig, key, payload)) = unwrap {
+            self.out.truncate(before);
+            return self.little_endian_block(sig, key, payload, pad_bytes);
+        }
         match handled {
             Ok(true) => {
                 self.warnings.append(&mut child.warnings);
@@ -525,6 +575,25 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// A block whose data is in little-endian layout (from a `liOP` envelope): written as one
+    /// into little-endian output, and with the `MIB8` / `46B8` marker into the big-endian
+    /// model, as a block of unknown layout read from a little-endian file is.
+    fn little_endian_block(&mut self, sig: [u8; 4], key: [u8; 4], data: &[u8], padding: &[u8]) -> Result<()> {
+        let long = uses_long_length(self.version, &key);
+        self.out.extend(sig.iter().rev());
+        if self.to.is_little() {
+            self.out.extend(key.iter().rev());
+        } else {
+            self.out.extend_from_slice(&key);
+        }
+        let at = self.out.len();
+        self.out.extend_from_slice(if long { &[0u8; 8] } else { &[0u8; 4] });
+        self.patch_len(at, long, data.len() as u64)?;
+        self.out.extend_from_slice(data);
+        self.out.extend_from_slice(padding);
+        Ok(())
+    }
+
     /// Transcodes a block's data by key. `Ok(false)` for keys without a known layout.
     fn block_body(&mut self, key: &[u8; 4]) -> Result<bool> {
         match key {
@@ -546,6 +615,9 @@ impl<'a> Tx<'a> {
             }
             // Text-engine global data: a textual structure, no byte order.
             b"Txt2" => self.rest()?,
+            // Local Image's AI-generation provenance: a big-endian length and UTF-8 JSON,
+            // stored the same in either byte order.
+            b"liGM" => self.rest()?,
             b"lnsr" => {
                 self.key()?;
             }

@@ -897,6 +897,105 @@ fn unknown_blocks_from_a_little_endian_file_are_kept_with_their_byte_order() {
     assert_eq!(ImageSourceData::from_bytes(&big).unwrap().0.global_blocks, back.global_blocks);
 }
 
+/// Local Image's AI-generation provenance (`liGM`) is stored the same in either byte order, so
+/// it survives saves to both, byte for byte, in PSD and PSB data at every depth.
+#[test]
+fn generation_block_is_byte_exact_across_orders_versions_and_depths() {
+    let json = br#"{"prompt":"fixed byte order","seed":18446744073709551615}"#;
+    let mut payload = b"LIGEN001".to_vec();
+    payload.extend_from_slice(&(json.len() as u32).to_be_bytes());
+    payload.extend_from_slice(json);
+    for version in [Version::Psd, Version::Psb] {
+        for depth in [8, 16, 32] {
+            let file = testgen::layered(version, ColorMode::Rgb, depth, Compression::Raw);
+            let mut data = known(&ImageSourceData::from_psd(&file));
+            data.layer_info.as_mut().unwrap().layers[0].blocks.push(TaggedBlock::new(*b"liGM", payload.clone()));
+            for order in [ByteOrder::Little, ByteOrder::Big, ByteOrder::Little] {
+                let (bytes, w) = data.to_bytes(order).unwrap();
+                assert!(w.is_empty(), "{w:?}");
+                let (parsed, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+                assert!(w.is_empty(), "{w:?}");
+                let block = parsed.layer_info.as_ref().unwrap().layers[0].block(b"liGM").unwrap();
+                assert!(!block.is_foreign_order());
+                assert_eq!(block.data, payload);
+                assert_eq!(known(&parsed).layer_info, known(&data).layer_info);
+                data = parsed;
+            }
+        }
+    }
+}
+
+/// A Local Image `liOP` envelope around a block of `key` whose data is in `order` (0 big, 1 little).
+fn opaque_envelope(order: u8, key: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut e = b"LI-TIFF-OPAQUE\0\x01".to_vec();
+    e.extend_from_slice(&[order, 0, 0, 0]);
+    e.extend_from_slice(b"8BIM");
+    e.extend_from_slice(key);
+    e.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    e.extend_from_slice(data);
+    e
+}
+
+/// Local Image keeps a block of unknown layout in a `liOP` envelope rather than lose it to the
+/// other byte order. One holding big-endian data is copied as it is, so it survives
+/// little-endian saves; one holding little-endian data is written back as that block.
+#[test]
+fn opaque_envelopes_keep_their_block_in_either_order() {
+    let clean = known(&sample_layers());
+    let mut d = clean.clone();
+    let big_data = opaque_envelope(0, b"Zzzz", &[1, 2, 3, 4, 5]);
+    d.global_blocks.push(TaggedBlock::new(*b"liOP", big_data.clone()));
+    let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(back.global_blocks, d.global_blocks);
+
+    // In a little-endian save, little-endian data leaves its envelope.
+    let little_data = [9, 8, 7, 6];
+    let native = [b"MIB8zzzZ".as_slice(), &4u32.to_le_bytes(), &little_data].concat();
+    let mut d = clean.clone();
+    d.global_blocks.push(TaggedBlock::new(*b"liOP", opaque_envelope(1, b"Zzzz", &little_data)));
+    let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    assert!(little.windows(native.len()).any(|x| x == native));
+    assert!(!little.windows(4).any(|x| x == b"POil"));
+
+    // Read from a little-endian file, it is the block of unknown layout that file would hold.
+    let mut raw = clean.to_bytes(ByteOrder::Little).unwrap().0;
+    let envelope = opaque_envelope(1, b"Zzzz", &little_data);
+    raw.extend_from_slice(b"MIB8POil");
+    raw.extend_from_slice(&(envelope.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&envelope);
+    let (back, w) = ImageSourceData::from_bytes(&raw).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let kept = back.global_blocks.iter().find(|b| &b.key == b"Zzzz").expect("unwrapped");
+    assert!(kept.is_foreign_order());
+    assert_eq!(kept.data, little_data);
+    assert!(back.to_bytes(ByteOrder::Little).unwrap().0.windows(native.len()).any(|x| x == native));
+}
+
+/// A malformed envelope, or one passing off data as a block of known layout, is never
+/// written out unchecked: a little-endian save drops it with a warning.
+#[test]
+fn malformed_opaque_envelopes_are_not_written() {
+    let clean = sample_layers();
+    let (expected, _) = clean.to_bytes(ByteOrder::Little).unwrap();
+    for case in 0..3 {
+        let mut data = opaque_envelope(1, b"Zzzz", &[1, 2, 3, 4]);
+        match case {
+            0 => data[28..32].copy_from_slice(&u32::MAX.to_be_bytes()),
+            1 => data[24..28].copy_from_slice(b"lyid"),
+            _ => data[20..24].fill(0),
+        }
+        let mut d = clean.clone();
+        d.global_blocks.push(TaggedBlock::new(*b"liOP", data));
+        let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+        assert_eq!(w.iter().filter(|w| w.starts_with("liOP block")).count(), 1, "case {case}: {w:?}");
+        assert_eq!(little, expected, "case {case}");
+    }
+}
+
 /// A PSB keeps `Mt16`/`Mt32`/`Mtrn`/`Alph` blocks of unknown layout verbatim, and their
 /// length field is 8 bytes (a PSB long key). Writing them into a little-endian TIFF must
 /// read that width; the old code looked the key up after reversing it for the target
