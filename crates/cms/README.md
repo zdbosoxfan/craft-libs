@@ -37,6 +37,8 @@ Buffers are checked once per call, before any pixel is written.
 * `Transform::gpu_matrix_shaper()`: accurate RGB input curves + matrix + output curves for
   display shaders. Float tables retain near-black detail; unsupported chains return `None`
   for the 3D LUT fallback. No GPU dependency is required by this crate.
+* `Transform::fast_grid()`: the device-link grid and output tables `eval_fast` uses (CMYK and
+  other CLUT transforms), so a shader can reproduce it; `None` for other transforms.
 * `transform::cached(src, dst, opts)`: process-wide transform cache.
 * `builtin::cicp_rgb(primaries, transfer, linear)`: the RGB profile for an ITU-T H.273 colour
   description (a HEIF `nclx` box, a video stream).

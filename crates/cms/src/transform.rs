@@ -90,6 +90,19 @@ impl Post {
     }
 }
 
+/// The device-link tables behind [`Transform::eval_fast`], for a GPU path that must match it:
+/// evaluate `clut` with [`Clut::eval`], then each output channel `x` through its `post` table
+/// at `clamp(x, 0, 1).sqrt().sqrt() * (len - 1)`, interpolated linearly. White fixed at
+/// construction is in the grid; a device white off the grid's nodes is matched exactly only by
+/// [`Transform::eval_fast`].
+#[derive(Clone, Copy, Debug)]
+pub struct FastGrid<'a> {
+    /// Table over the input space.
+    pub clut: &'a Clut,
+    /// Output curve tables, one per output channel.
+    pub post: Option<&'a [Vec<f32>]>,
+}
+
 /// A colour transform from one profile's device space to another's.
 ///
 /// Build once (it precomputes lookup tables) and apply to any number of buffers from any
@@ -328,6 +341,13 @@ impl Transform {
             }
         }
         GpuMatrixShaper::from_parts(rows, curves, self.post.as_ref().map(|p| p.tables.as_slice()))
+    }
+
+    /// The tables [`Transform::eval_fast`] interpolates, as they are (no resampling); `None` when
+    /// the transform has no device-link grid (matrix/curve and analytic transforms).
+    pub fn fast_grid(&self) -> Option<FastGrid<'_>> {
+        let Core::Grid(clut) = &self.core else { return None };
+        Some(FastGrid { clut, post: self.post.as_ref().map(|p| p.tables.as_slice()) })
     }
 
     /// Exact evaluation of one colour: `input` holds at least `inputs` normalised values, `out`

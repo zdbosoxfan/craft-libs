@@ -215,6 +215,34 @@ fn matrix_trc_blocks_match_per_pixel_eval() {
     }
 }
 
+/// A GPU path that interpolates the exported grid and output tables as documented gets the
+/// same values as `eval_fast`, in both CMYK directions.
+#[test]
+fn fast_grid_reproduces_eval_fast() {
+    let fast_grid_eval = |g: craft_cms::transform::FastGrid<'_>, input: &[f32]| {
+        let mut out = vec![0.0f32; g.clut.outputs()];
+        g.clut.eval(input, &mut out).unwrap();
+        for (v, t) in out.iter_mut().zip(g.post.unwrap_or_default()) {
+            let u = v.clamp(0.0, 1.0).sqrt().sqrt() * (t.len() - 1) as f32;
+            let i = (u as usize).min(t.len() - 2);
+            *v = t[i] + (t[i + 1] - t[i]) * (u - i as f32);
+        }
+        out
+    };
+    for (src, dst) in [(cmyk(), srgb()), (srgb(), cmyk())] {
+        let t = Transform::new(src, dst, Intent::RelativeColorimetric, true).unwrap();
+        let g = t.fast_grid().expect("CMYK transforms use a device-link grid");
+        for n in 0..500u32 {
+            let input: Vec<f32> =
+                (0..t.inputs() as u32).map(|k| ((n * 7 + k * 131).wrapping_mul(2654435761) >> 8) as f32 / (1 << 24) as f32).collect();
+            let mut want = vec![0.0f32; t.outputs()];
+            t.eval_fast(&input, &mut want).unwrap();
+            assert_eq!(fast_grid_eval(g, &input), want, "{input:?}");
+        }
+    }
+    assert!(Transform::new(srgb(), Builtin::DisplayP3.profile(), Intent::RelativeColorimetric, true).unwrap().fast_grid().is_none());
+}
+
 /// 8-bit and 16-bit conversion through an analytic pipeline (no lookup table, here RGB to Lab)
 /// must equal the exact per-pixel evaluation. The 8-bit path tabulates the first stage's
 /// curves per code; `curves_are_tables` selects whether those curves are parametric (their
